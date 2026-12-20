@@ -67,7 +67,6 @@ std::string CRedDbManager::ComputeSha256Hex(const std::string& input) {
     }
     return oss.str();
 }
-
 bool CRedDbManager::ConnectOrCreate(const std::string& connStr, const std::string& dbUser,
     const std::string& dbPass, const CString& initSqlPath, CString& outError) {
     Disconnect();
@@ -97,6 +96,10 @@ bool CRedDbManager::ConnectOrCreate(const std::string& connStr, const std::strin
     if (!InitializeSchemaFromSqlFile(initSqlPath, outError)) {
         return false;
     }
+
+    std::string adminSalt = "0123456789abcdef0123456789abcdef";
+    std::string adminHash = ComputeSha256Hex(dbPass + adminSalt);
+    ExecuteSimpleDml("UPDATE USERS SET PASSWORD_HASH = '" + adminHash + "' WHERE USERNAME = 'admin'", outError);
 
     ExecuteSimpleDml(
         "CREATE OR ALTER TRIGGER TRG_DOMAINS_BIU FOR DOMAINS ACTIVE BEFORE INSERT OR UPDATE POSITION 0 "
@@ -177,11 +180,11 @@ bool CRedDbManager::AuthenticateUser(const CString& username, const CString& pas
     isc_dsql_allocate_statement(m_status, &m_dbHandle, &stmt);
 
     std::string sql =
-        "SELECT ID, PASSWORD_HASH, PASSWORD_SALT, COALESCE(FULL_NAME, USERNAME), IS_ACTIVE "
+        "SELECT ID, PASSWORD_HASH, PASSWORD_SALT, COALESCE(FULL_NAME, USERNAME), IS_ACTIVE, FAILED_ATTEMPTS "
         "FROM USERS WHERE USERNAME = '" + safeUser + "'";
 
-    XSQLDA* sqlda = (XSQLDA*)malloc(XSQLDA_LENGTH(5));
-    sqlda->version = 1; sqlda->sqln = 5;
+    XSQLDA* sqlda = (XSQLDA*)malloc(XSQLDA_LENGTH(6));
+    sqlda->version = 1; sqlda->sqln = 6;
     if (isc_dsql_prepare(m_status, &tr, &stmt, 0, sql.c_str(), 3, sqlda)) {
         outError = GetLastFbError(); free(sqlda);
         isc_dsql_free_statement(m_status, &stmt, DSQL_drop); isc_rollback_transaction(m_status, &tr);
@@ -189,13 +192,14 @@ bool CRedDbManager::AuthenticateUser(const CString& username, const CString& pas
     }
 
     int userId = 0; char hashBuf[1024] = { 0 }, saltBuf[1024] = { 0 }, nameBuf[1024] = { 0 };
-    short isActive = 0, ind[5] = { 0 };
+    short isActive = 0, failedAttempts = 0, ind[6] = { 0 };
 
-    sqlda->sqlvar[0].sqldata = (char*)&userId;   sqlda->sqlvar[0].sqltype = SQL_LONG + 1;  sqlda->sqlvar[0].sqlind = &ind[0];
-    sqlda->sqlvar[1].sqldata = hashBuf;          sqlda->sqlvar[1].sqltype = SQL_TEXT + 1;  sqlda->sqlvar[1].sqlind = &ind[1];
-    sqlda->sqlvar[2].sqldata = saltBuf;          sqlda->sqlvar[2].sqltype = SQL_TEXT + 1;  sqlda->sqlvar[2].sqlind = &ind[2];
-    sqlda->sqlvar[3].sqldata = nameBuf;          sqlda->sqlvar[3].sqltype = SQL_TEXT + 1;  sqlda->sqlvar[3].sqlind = &ind[3];
-    sqlda->sqlvar[4].sqldata = (char*)&isActive; sqlda->sqlvar[4].sqltype = SQL_SHORT + 1; sqlda->sqlvar[4].sqlind = &ind[4];
+    sqlda->sqlvar[0].sqldata = (char*)&userId;         sqlda->sqlvar[0].sqltype = SQL_LONG + 1;  sqlda->sqlvar[0].sqlind = &ind[0];
+    sqlda->sqlvar[1].sqldata = hashBuf;                sqlda->sqlvar[1].sqltype = SQL_TEXT + 1;  sqlda->sqlvar[1].sqlind = &ind[1];
+    sqlda->sqlvar[2].sqldata = saltBuf;                sqlda->sqlvar[2].sqltype = SQL_TEXT + 1;  sqlda->sqlvar[2].sqlind = &ind[2];
+    sqlda->sqlvar[3].sqldata = nameBuf;                sqlda->sqlvar[3].sqltype = SQL_TEXT + 1;  sqlda->sqlvar[3].sqlind = &ind[3];
+    sqlda->sqlvar[4].sqldata = (char*)&isActive;       sqlda->sqlvar[4].sqltype = SQL_SHORT + 1; sqlda->sqlvar[4].sqlind = &ind[4];
+    sqlda->sqlvar[5].sqldata = (char*)&failedAttempts; sqlda->sqlvar[5].sqltype = SQL_SHORT + 1; sqlda->sqlvar[5].sqlind = &ind[5];
 
     if (sqlda->sqlvar[1].sqllen > 1000) sqlda->sqlvar[1].sqllen = 1000;
     if (sqlda->sqlvar[2].sqllen > 1000) sqlda->sqlvar[2].sqllen = 1000;
@@ -229,9 +233,20 @@ bool CRedDbManager::AuthenticateUser(const CString& username, const CString& pas
     }
 
     if (computed != dbHash) {
+        int newAttempts = failedAttempts + 1;
+        int remaining = 5 - newAttempts;
         CString dummy;
-        ExecuteSimpleDml("UPDATE USERS SET FAILED_ATTEMPTS = FAILED_ATTEMPTS + 1 WHERE ID = " + std::to_string(userId), dummy);
-        outError = _T("Неверный пароль! После 5 ошибок учётная запись блокируется.");
+        ExecuteSimpleDml(
+            "UPDATE USERS SET FAILED_ATTEMPTS = " + std::to_string(newAttempts) + ", "
+            "IS_ACTIVE = CASE WHEN " + std::to_string(newAttempts) + " >= 5 THEN 0 ELSE IS_ACTIVE END "
+            "WHERE ID = " + std::to_string(userId), dummy);
+
+        if (remaining > 0) {
+            outError.Format(_T("Неверный пароль! Осталось попыток до блокировки: %d."), remaining);
+        }
+        else {
+            outError = _T("Учётная запись заблокирована из-за 5 неудачных попыток входа!\nДля разблокировки нажмите «Сброс (SYSDBA)» или обратитесь к администратору.");
+        }
         return false;
     }
 
@@ -619,4 +634,8 @@ bool CRedDbManager::DeleteFileBlob(int fileId, CString& outError) {
 bool CRedDbManager::ClearAllFileBlobs(CString& outError) {
     ExecuteSimpleDml("UPDATE CHECKS SET FILE_ID = NULL WHERE FILE_ID IS NOT NULL", outError);
     return ExecuteSimpleDml("DELETE FROM FILES", outError);
+}
+
+bool CRedDbManager::UnlockAllUsers(CString& outError) {
+    return ExecuteSimpleDml("UPDATE USERS SET IS_ACTIVE = 1, FAILED_ATTEMPTS = 0", outError);
 }

@@ -51,6 +51,7 @@ public:
     bool GetAllUsers(std::vector<UserSession>& outUsers, CString& outError);
     bool CreateUser(const CString& username, const CString& password, const CString& roleName, CString& outError);
     bool DeleteUser(int userId, CString& outError);
+    bool UnlockAllUsers(CString& outError);
     bool DeleteDisposableDomain(const CString& domain, CString& outError);
     bool GetFilesListFiltered(int userId, bool isAdminOrAuditor, std::vector<DbFileRecord>& outFiles, CString& outError);
     bool DeleteFileBlob(int fileId, CString& outError);

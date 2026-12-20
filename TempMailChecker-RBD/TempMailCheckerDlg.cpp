@@ -10,6 +10,7 @@
 #include <windns.h>
 #pragma comment(lib, "Dnsapi.lib")
 
+#define IDC_BTN_OPEN_DB_DIR 5010
 
 static bool HasValidMxRecord(const CString& domain, bool& outNetworkOffline)
 {
@@ -34,17 +35,15 @@ static bool HasValidMxRecord(const CString& domain, bool& outNetworkOffline)
     return false;
 }
 
-
 #ifdef _DEBUG
 #define new DEBUG_NEW
 #endif
-
 
 static bool IsValidEmailStrict(const CString& email)
 {
     int atPos = email.Find(_T('@'));
     if (atPos <= 0 || atPos != email.ReverseFind(_T('@')))
-        return false; // Нет '@' или их несколько
+        return false;
 
     CString local = email.Left(atPos);
     CString domain = email.Mid(atPos + 1);
@@ -52,7 +51,6 @@ static bool IsValidEmailStrict(const CString& email)
     if (local.IsEmpty() || domain.GetLength() < 4)
         return false;
 
-    // Запрет пробелов, двойных точек и точек по краям
     if (email.Find(_T(' ')) != -1 || email.Find(_T("..")) != -1)
         return false;
     if (local[0] == _T('.') || local[local.GetLength() - 1] == _T('.'))
@@ -62,10 +60,9 @@ static bool IsValidEmailStrict(const CString& email)
 
     int lastDot = domain.ReverseFind(_T('.'));
     if (lastDot == -1 || domain.GetLength() - lastDot - 1 < 2)
-        return false; // Нет доменной зоны или она короче 2 символов
+        return false;
 
-    // Проверка на дублирование доменной зоны (например, mail.ru.ru или https://com.com)
-    CString tld = domain.Mid(lastDot); // ".ru"
+    CString tld = domain.Mid(lastDot);
     CString beforeTld = domain.Left(lastDot);
     if (beforeTld.GetLength() >= tld.GetLength() &&
         beforeTld.Right(tld.GetLength()).CompareNoCase(tld) == 0)
@@ -76,7 +73,72 @@ static bool IsValidEmailStrict(const CString& email)
     return true;
 }
 
+class CDbConnectPromptDlg : public CDialogEx {
+public:
+    CString m_host, m_path, m_user, m_pass;
+    CEdit m_editHost, m_editPath, m_editUser, m_editPass;
 
+    CDbConnectPromptDlg(const CString& h, const CString& p, const CString& u, const CString& pw, CWnd* pParent = nullptr)
+        : CDialogEx(IDD_ABOUTBOX, pParent), m_host(h), m_path(p), m_user(u), m_pass(pw) {
+    }
+
+    BOOL OnInitDialog() override {
+        CDialogEx::OnInitDialog();
+        ModifyStyleEx(0, WS_EX_APPWINDOW);
+        SetIcon(AfxGetApp()->LoadIcon(IDR_MAINFRAME), TRUE);
+        SetWindowText(_T("Настройка подключения к Ред БД"));
+
+        CWnd* pChild = GetWindow(GW_CHILD);
+        while (pChild) { pChild->ShowWindow(SW_HIDE); pChild = pChild->GetWindow(GW_HWNDNEXT); }
+
+        MoveWindow(0, 0, 420, 260);
+        CenterWindow();
+
+        CFont* pFont = GetFont();
+        auto makeLabel = [&](LPCTSTR text, int y) {
+            CStatic* lbl = new CStatic();
+            lbl->Create(text, WS_CHILD | WS_VISIBLE, CRect(20, y, 140, y + 22), this);
+            lbl->SetFont(pFont);
+            };
+
+        makeLabel(_T("Сервер (Host):"), 22);
+        m_editHost.Create(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, CRect(145, 20, 385, 44), this, 4001);
+        m_editHost.SetFont(pFont); m_editHost.SetWindowText(m_host);
+
+        makeLabel(_T("Путь к БД:"), 58);
+        m_editPath.Create(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, CRect(145, 56, 385, 80), this, 4002);
+        m_editPath.SetFont(pFont); m_editPath.SetWindowText(m_path);
+
+        makeLabel(_T("Логин СУБД:"), 94);
+        m_editUser.Create(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, CRect(145, 92, 385, 116), this, 4003);
+        m_editUser.SetFont(pFont); m_editUser.SetWindowText(m_user);
+
+        makeLabel(_T("Пароль SYSDBA:"), 130);
+        m_editPass.Create(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, CRect(145, 128, 385, 152), this, 4004);
+        m_editPass.SetFont(pFont); m_editPass.SetWindowText(m_pass);
+
+        CButton* btnOk = new CButton();
+        btnOk->Create(_T("Подключиться"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, CRect(145, 175, 265, 205), this, IDOK);
+        btnOk->SetFont(pFont);
+        SetDefID(IDOK);
+
+        CButton* btnCancel = new CButton();
+        btnCancel->Create(_T("Отмена"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, CRect(275, 175, 385, 205), this, IDCANCEL);
+        btnCancel->SetFont(pFont);
+
+        m_editPass.SetFocus();
+        m_editPass.SetSel(0, -1);
+        return FALSE;
+    }
+
+    void OnOK() override {
+        m_editHost.GetWindowText(m_host);
+        m_editPath.GetWindowText(m_path);
+        m_editUser.GetWindowText(m_user);
+        m_editPass.GetWindowText(m_pass);
+        CDialogEx::OnOK();
+    }
+};
 BEGIN_MESSAGE_MAP(CTempMailCheckerDlg, CDialogEx)
     ON_WM_SYSCOMMAND()
     ON_WM_PAINT()
@@ -90,7 +152,7 @@ BEGIN_MESSAGE_MAP(CTempMailCheckerDlg, CDialogEx)
     ON_WM_SIZE()
     ON_WM_GETMINMAXINFO()
     ON_BN_CLICKED(IDC_BTN_SWITCH_USER, &CTempMailCheckerDlg::OnBnClickedBtnSwitchUser)
-
+    ON_BN_CLICKED(IDC_BTN_OPEN_DB_DIR, &CTempMailCheckerDlg::OnBnClickedBtnDbArchive)
 END_MESSAGE_MAP()
 
 CTempMailCheckerDlg::CTempMailCheckerDlg(CWnd* pParent)
@@ -127,7 +189,7 @@ BOOL CTempMailCheckerDlg::OnInitDialog() {
 
     CString iniPath = appDir + _T("\\config.ini");
     TCHAR buf[512];
-    GetPrivateProfileString(_T("Database"), _T("Host"), _T(""), buf, 512, iniPath);
+    GetPrivateProfileString(_T("Database"), _T("Host"), _T("localhost"), buf, 512, iniPath);
     CString host = buf;
     GetPrivateProfileString(_T("Database"), _T("Port"), _T("3050"), buf, 512, iniPath);
     CString port = buf;
@@ -135,53 +197,63 @@ BOOL CTempMailCheckerDlg::OnInitDialog() {
     CString dbPath = buf;
     if (dbPath.IsEmpty()) dbPath = _T("TEMPMAIL.FDB");
 
-    // Если путь к базе относительный, проверяем, нет ли кириллицы в папке приложения
-    if (dbPath.Find(_T(':')) == -1) {
-        CString srcDb = appDir + _T("\\") + dbPath;
-        bool hasNonAscii = false;
-        for (int i = 0; i < srcDb.GetLength(); ++i) {
-            if (srcDb[i] > 127) { hasNonAscii = true; break; }
-        }
-        if (hasNonAscii) {
-            CString safeDir = _T("C:\\Users\\Public\\TempMailChecker");
-            CreateDirectory(safeDir, nullptr);
-            CString safeDb = safeDir + _T("\\") + dbPath;
-            if (GetFileAttributes(safeDb) == INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributes(srcDb) != INVALID_FILE_ATTRIBUTES) {
-                CopyFile(srcDb, safeDb, TRUE);
-            }
-            dbPath = safeDb;
-        }
-        else {
-            dbPath = srcDb;
-        }
-    }
-
     GetPrivateProfileString(_T("Database"), _T("DbUser"), _T("SYSDBA"), buf, 512, iniPath);
     CString dbUser = buf;
-    GetPrivateProfileString(_T("Database"), _T("DbPassword"), _T("masterkey"), buf, 512, iniPath);
+    GetPrivateProfileString(_T("Database"), _T("DbPassword"), _T("admin"), buf, 512, iniPath);
     CString dbPass = buf;
 
-    CString connCStr;
-    host.Trim();
-    if (host.IsEmpty()) {
-        connCStr = dbPath; // Передаётся короткое имя "TEMPMAIL.FDB" без кириллицы
-    }
-    else {
-        connCStr.Format(_T("%s/%s:%s"), (LPCTSTR)host, (LPCTSTR)port, (LPCTSTR)dbPath);
-    }
-
-    CT2CA connAnsi(connCStr), userAnsi(dbUser), passAnsi(dbPass);
     CString initSql = appDir + _T("\\sql\\init_db.sql");
-
     CString err;
-    if (!m_dbManager.ConnectOrCreate((const char*)connAnsi, (const char*)userAnsi, (const char*)passAnsi, initSql, err)) {
-        MessageBox(_T("Ошибка подключения к Ред Базе Данных:\n") + err, _T("Критическая ошибка БД"), MB_OK | MB_ICONERROR);
-        EndDialog(IDCANCEL);
-        return FALSE;
+
+    while (true) {
+        CString realPath = dbPath;
+        if (realPath.Find(_T(':')) == -1) {
+            CString srcDb = appDir + _T("\\") + realPath;
+            bool hasNonAscii = false;
+            for (int i = 0; i < srcDb.GetLength(); ++i) {
+                if (srcDb[i] > 127) { hasNonAscii = true; break; }
+            }
+            if (hasNonAscii) {
+                CString safeDir = _T("C:\\Users\\Public\\TempMailChecker");
+                CreateDirectory(safeDir, nullptr);
+                CString safeDb = safeDir + _T("\\") + realPath;
+                if (GetFileAttributes(safeDb) == INVALID_FILE_ATTRIBUTES &&
+                    GetFileAttributes(srcDb) != INVALID_FILE_ATTRIBUTES) {
+                    CopyFile(srcDb, safeDb, TRUE);
+                }
+                realPath = safeDb;
+            }
+            else {
+                realPath = srcDb;
+            }
+        }
+
+        CString connCStr;
+        host.Trim();
+        if (host.IsEmpty()) connCStr = realPath;
+        else connCStr.Format(_T("%s/%s:%s"), (LPCTSTR)host, (LPCTSTR)port, (LPCTSTR)realPath);
+
+        CT2CA connAnsi(connCStr), userAnsi(dbUser), passAnsi(dbPass);
+        if (m_dbManager.ConnectOrCreate((const char*)connAnsi, (const char*)userAnsi, (const char*)passAnsi, initSql, err)) {
+            WritePrivateProfileString(_T("Database"), _T("Host"), host, iniPath);
+            WritePrivateProfileString(_T("Database"), _T("Path"), dbPath, iniPath);
+            WritePrivateProfileString(_T("Database"), _T("DbUser"), dbUser, iniPath);
+            WritePrivateProfileString(_T("Database"), _T("DbPassword"), dbPass, iniPath);
+            break;
+        }
+
+        AfxMessageBox(_T("Не удалось подключиться к Ред Базе Данных:\n") + err + _T("\n\nПроверьте пароль SYSDBA и параметры подключения."), MB_ICONWARNING);
+        CDbConnectPromptDlg promptDlg(host, dbPath, dbUser, dbPass, this);
+        if (promptDlg.DoModal() != IDOK) {
+            EndDialog(IDCANCEL);
+            return FALSE;
+        }
+        host = promptDlg.m_host;
+        dbPath = promptDlg.m_path;
+        dbUser = promptDlg.m_user;
+        dbPass = promptDlg.m_pass;
     }
 
-    // Модальная авторизация пользователя
     CLoginDlg loginDlg(&m_dbManager, m_currentUser, this);
     if (loginDlg.DoModal() != IDOK) {
         EndDialog(IDCANCEL);
@@ -190,19 +262,28 @@ BOOL CTempMailCheckerDlg::OnInitDialog() {
 
     ApplyUserPermissions();
 
+    CRect rcArch(160, 318, 295, 350);
+    if (CWnd* pArch = GetDlgItem(IDC_BTN_DB_ARCHIVE)) {
+        pArch->GetWindowRect(&rcArch);
+        ScreenToClient(&rcArch);
+    }
+    CButton* pBtnDbDir = new CButton();
+    pBtnDbDir->Create(_T("Папка БД"), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        CRect(rcArch.right + 8, rcArch.top, rcArch.right + 98, rcArch.bottom),
+        this, IDC_BTN_OPEN_DB_DIR);
+    pBtnDbDir->SetFont(GetFont());
 
-    // Загрузка активного справочника временных доменов из Ред БД
     if (m_dbManager.LoadActiveDomains(m_disposableDomains, err)) {
         CString logMsg;
         logMsg.Format(_T("[OK] Подключено к Ред БД. Загружено %zu временных доменов.\r\n"), m_disposableDomains.size());
         m_editLog.SetWindowText(logMsg);
-    } else {
+    }
+    else {
         m_editLog.SetWindowText(_T("[ОШИБКА] ") + err);
     }
 
     return TRUE;
 }
-
 void CTempMailCheckerDlg::OnSysCommand(UINT nID, LPARAM lParam) {
     CDialogEx::OnSysCommand(nID, lParam);
 }
@@ -215,7 +296,8 @@ void CTempMailCheckerDlg::OnPaint() {
         CRect rect;
         GetClientRect(&rect);
         dc.DrawIcon((rect.Width() - cxIcon + 1) / 2, (rect.Height() - cyIcon + 1) / 2, m_hIcon);
-    } else {
+    }
+    else {
         CDialogEx::OnPaint();
     }
 }
@@ -225,8 +307,8 @@ HCURSOR CTempMailCheckerDlg::OnQueryDragIcon() {
 }
 
 static bool IsAsciiLetter(wchar_t ch) { return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z'); }
-static bool IsAsciiDigit(wchar_t ch)  { return (ch >= L'0' && ch <= L'9'); }
-static bool IsAsciiAlnum(wchar_t ch)  { return IsAsciiLetter(ch) || IsAsciiDigit(ch); }
+static bool IsAsciiDigit(wchar_t ch) { return (ch >= L'0' && ch <= L'9'); }
+static bool IsAsciiAlnum(wchar_t ch) { return IsAsciiLetter(ch) || IsAsciiDigit(ch); }
 
 bool CTempMailCheckerDlg::IsValidEmail(const CString& email) const {
     CString str = email;
@@ -259,7 +341,6 @@ bool CTempMailCheckerDlg::IsValidEmail(const CString& email) const {
     if (tld.GetLength() < 2) return false;
     for (int i = 0; i < tld.GetLength(); i++) if (!IsAsciiLetter(tld[i])) return false;
 
-    // Запрет дублирующейся доменной зоны (например, mail.ru.ru или com.com)
     CString dotTld = _T(".") + tld;
     CString beforeTld = domain.Left(lastDotPos);
     if (beforeTld.GetLength() >= dotTld.GetLength() &&
@@ -269,7 +350,6 @@ bool CTempMailCheckerDlg::IsValidEmail(const CString& email) const {
 
     return true;
 }
-
 
 bool CTempMailCheckerDlg::IsDisposable(const CString& email) const {
     int atPos = email.Find(_T('@'));
@@ -338,16 +418,14 @@ void CTempMailCheckerDlg::OnBnClickedBtnCheckSingle() {
     m_editEmail.SetWindowText(_T(""));
     m_editEmail.SetFocus();
 }
-
 void CTempMailCheckerDlg::OnBnClickedBtnLoadFile() {
     CFileDialog dlg(TRUE, _T("*.txt"), NULL, OFN_HIDEREADONLY | OFN_FILEMUSTEXIST,
-                    _T("Text Files (*.txt)|*.txt|CSV Files (*.csv)|*.csv|All Files (*.*)|*.*||"), this);
+        _T("Text Files (*.txt)|*.txt|CSV Files (*.csv)|*.csv|All Files (*.*)|*.*||"), this);
     if (dlg.DoModal() != IDOK) return;
 
     CString filePath = dlg.GetPathName();
     CString fileName = dlg.GetFileName();
 
-    // Сохранение исходного файла в таблицу FILES в поле BLOB
     CFile rawFile;
     int dbFileId = 0;
     CString err;
@@ -389,7 +467,7 @@ void CTempMailCheckerDlg::OnBnClickedBtnLoadFile() {
 
     CString logMsg;
     logMsg.Format(_T("[OK] Файл сохранён в BLOB (ID=%d) и обработан: корректных %d, временных %d, ошибок %d.\r\n"),
-                  dbFileId, processedCount, tempCount, invalidCount);
+        dbFileId, processedCount, tempCount, invalidCount);
     m_editLog.SetWindowText(logMsg);
 }
 
@@ -400,10 +478,10 @@ void CTempMailCheckerDlg::OnBnClickedBtnSaveFile() {
     }
 
     CFileDialog dlg(FALSE, _T("txt"), _T("email_check_report"), OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT,
-                    _T("Text Files (*.txt)|*.txt|All Files (*.*)|*.*||"), this);
+        _T("Text Files (*.txt)|*.txt|All Files (*.*)|*.*||"), this);
     if (dlg.DoModal() != IDOK) return;
 
-    std::vector<unsigned char> reportBuf = { 0xEF, 0xBB, 0xBF }; // UTF-8 BOM
+    std::vector<unsigned char> reportBuf = { 0xEF, 0xBB, 0xBF };
     AppendUtf8Line(reportBuf, _T("================================================================================"));
     AppendUtf8Line(reportBuf, _T("                    ОТЧЁТ ПРОВЕРКИ EMAIL АДРЕСОВ (РЕД БД)"));
     AppendUtf8Line(reportBuf, _T("================================================================================"));
@@ -412,9 +490,9 @@ void CTempMailCheckerDlg::OnBnClickedBtnSaveFile() {
     CTime currentTime = CTime::GetCurrentTime();
     CString dateStr;
     dateStr.Format(_T("Дата создания: %02d.%02d.%d %02d:%02d:%02d | Оператор: %s"),
-                   currentTime.GetDay(), currentTime.GetMonth(), currentTime.GetYear(),
-                   currentTime.GetHour(), currentTime.GetMinute(), currentTime.GetSecond(),
-                   (LPCTSTR)m_currentUser.username);
+        currentTime.GetDay(), currentTime.GetMonth(), currentTime.GetYear(),
+        currentTime.GetHour(), currentTime.GetMinute(), currentTime.GetSecond(),
+        (LPCTSTR)m_currentUser.username);
     AppendUtf8Line(reportBuf, dateStr);
     AppendUtf8Line(reportBuf, _T("--------------------------------------------------------------------------------"));
 
@@ -422,19 +500,17 @@ void CTempMailCheckerDlg::OnBnClickedBtnSaveFile() {
     for (int i = 0; i < count; i++) {
         CString line;
         line.Format(_T("%-4d  %-45s %s"), i + 1,
-                    (LPCTSTR)m_listResults.GetItemText(i, 0),
-                    (LPCTSTR)m_listResults.GetItemText(i, 1));
+            (LPCTSTR)m_listResults.GetItemText(i, 0),
+            (LPCTSTR)m_listResults.GetItemText(i, 1));
         AppendUtf8Line(reportBuf, line);
     }
 
-    // 1. Запись на диск
     CFile file;
     if (file.Open(dlg.GetPathName(), CFile::modeCreate | CFile::modeWrite)) {
         file.Write(reportBuf.data(), (UINT)reportBuf.size());
         file.Close();
     }
 
-    // 2. Сохранение в таблицу FILES в поле BLOB
     int reportId = 0;
     CString err;
     if (m_dbManager.SaveFileBlob(dlg.GetFileName(), _T("REPORT"), reportBuf, m_currentUser.userId, reportId, err)) {
@@ -453,10 +529,33 @@ void CTempMailCheckerDlg::OnBnClickedBtnAddDomain() {
 }
 
 void CTempMailCheckerDlg::OnBnClickedBtnDbArchive() {
+    const MSG* pMsg = GetCurrentMessage();
+    if (pMsg && pMsg->message == WM_COMMAND && LOWORD(pMsg->wParam) == IDC_BTN_OPEN_DB_DIR) {
+        CString appDir = GetAppDir();
+        CString iniPath = appDir + _T("\\config.ini");
+        TCHAR buf[512];
+        GetPrivateProfileString(_T("Database"), _T("Path"), _T("TEMPMAIL.FDB"), buf, 512, iniPath);
+        CString dbPath = buf;
+        if (dbPath.IsEmpty()) dbPath = _T("TEMPMAIL.FDB");
+
+        if (dbPath.Find(_T(':')) == -1) {
+            CString srcDb = appDir + _T("\\") + dbPath;
+            bool hasNonAscii = false;
+            for (int i = 0; i < srcDb.GetLength(); ++i) {
+                if (srcDb[i] > 127) { hasNonAscii = true; break; }
+            }
+            dbPath = hasNonAscii ? (_T("C:\\Users\\Public\\TempMailChecker\\") + dbPath) : srcDb;
+        }
+
+        CString param;
+        param.Format(_T("/select,\"%s\""), (LPCTSTR)dbPath);
+        ShellExecute(NULL, _T("open"), _T("explorer.exe"), param, NULL, SW_SHOWNORMAL);
+        return;
+    }
+
     CDbArchiveDlg archiveDlg(&m_dbManager, m_currentUser, this);
     archiveDlg.DoModal();
 }
-
 
 void CTempMailCheckerDlg::OnBnClickedBtnClearAll() {
     if (m_listResults.GetItemCount() > 0 &&
@@ -466,10 +565,11 @@ void CTempMailCheckerDlg::OnBnClickedBtnClearAll() {
     m_listResults.DeleteAllItems();
     m_editEmail.SetFocus();
 }
+
 void CTempMailCheckerDlg::OnGetMinMaxInfo(MINMAXINFO* lpMMI)
 {
-    lpMMI->ptMinTrackSize.x = 760; // Минимальная ширина окна (все кнопки помещаются)
-    lpMMI->ptMinTrackSize.y = 480; // Минимальная высота окна
+    lpMMI->ptMinTrackSize.x = 840;
+    lpMMI->ptMinTrackSize.y = 480;
     CDialogEx::OnGetMinMaxInfo(lpMMI);
 }
 
@@ -484,7 +584,6 @@ void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy)
     const int btnW1 = 100, btnW2 = 125, btnW3 = 115;
     const int gap = 8;
 
-    // 1. Верхняя панель
     int rightBtnsTotal = btnW1 + btnW2 + btnW3 + gap * 3;
     int editW = max(120, cx - margin * 2 - rightBtnsTotal);
     if (CWnd* p = GetDlgItem(IDC_EDIT_EMAIL))       p->MoveWindow(margin, margin, editW, topBarH);
@@ -493,7 +592,6 @@ void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy)
     if (CWnd* p = GetDlgItem(IDC_BTN_LOAD_FILE))    p->MoveWindow(xPos, margin, btnW2, topBarH); xPos += btnW2 + gap;
     if (CWnd* p = GetDlgItem(IDC_BTN_ADMIN_PANEL))  p->MoveWindow(xPos, margin, btnW3, topBarH);
 
-    // 2. Нижняя панель
     int logH = 120;
     int midBarH = 32;
     int logY = cy - margin - logH;
@@ -502,25 +600,25 @@ void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy)
     if (CWnd* p = GetDlgItem(IDC_EDIT_LOG)) p->MoveWindow(margin, logY, cx - margin * 2, logH);
 
     CWnd* pSwitch = GetDlgItem(IDC_BTN_SWITCH_USER);
-    int bSaveW = 135, bArchW = 135, bSwitchW = pSwitch ? 155 : 0, bClearW = 100;
+    CWnd* pDbDir = GetDlgItem(IDC_BTN_OPEN_DB_DIR);
+    int bSaveW = 135, bArchW = 135, bDbDirW = pDbDir ? 90 : 0, bSwitchW = pSwitch ? 155 : 0, bClearW = 100;
 
-    if (CWnd* p = GetDlgItem(IDC_BTN_SAVE_FILE))  p->MoveWindow(margin, midY, bSaveW, midBarH);
-    if (CWnd* p = GetDlgItem(IDC_BTN_DB_ARCHIVE)) p->MoveWindow(margin + bSaveW + gap, midY, bArchW, midBarH);
-    if (CWnd* p = GetDlgItem(IDC_BTN_CLEAR_ALL))  p->MoveWindow(cx - margin - bClearW, midY, bClearW, midBarH);
+    if (CWnd* p = GetDlgItem(IDC_BTN_SAVE_FILE))   p->MoveWindow(margin, midY, bSaveW, midBarH);
+    if (CWnd* p = GetDlgItem(IDC_BTN_DB_ARCHIVE))  p->MoveWindow(margin + bSaveW + gap, midY, bArchW, midBarH);
+    if (pDbDir) pDbDir->MoveWindow(margin + bSaveW + bArchW + gap * 2, midY, bDbDirW, midBarH);
+    if (CWnd* p = GetDlgItem(IDC_BTN_CLEAR_ALL))   p->MoveWindow(cx - margin - bClearW, midY, bClearW, midBarH);
     if (pSwitch) pSwitch->MoveWindow(cx - margin - bClearW - gap - bSwitchW, midY, bSwitchW, midBarH);
 
-    int infoX = margin + bSaveW + bArchW + gap * 2;
+    int infoX = margin + bSaveW + bArchW + (pDbDir ? (bDbDirW + gap) : 0) + gap * 2;
     int infoW = max(60, cx - margin - bClearW - (pSwitch ? (bSwitchW + gap) : 0) - gap - infoX);
     if (CWnd* p = GetDlgItem(IDC_STATIC_USER_INFO)) p->MoveWindow(infoX, midY + 7, infoW, 20);
 
-    // 3. Таблица результатов
     int listY = margin + topBarH + gap;
     int listH = max(80, midY - gap - listY);
     m_listResults.MoveWindow(margin, listY, cx - margin * 2, listH, FALSE);
 
     Invalidate(TRUE);
 }
-
 
 BOOL CTempMailCheckerDlg::PreTranslateMessage(MSG* pMsg)
 {
@@ -530,7 +628,7 @@ BOOL CTempMailCheckerDlg::PreTranslateMessage(MSG* pMsg)
         {
             OnBnClickedBtnCheckSingle();
         }
-        return TRUE; // Блокируем закрытие диалога по Enter
+        return TRUE;
     }
     return CDialogEx::PreTranslateMessage(pMsg);
 }
@@ -555,7 +653,6 @@ void CTempMailCheckerDlg::ApplyUserPermissions()
     GetDlgItem(IDC_BTN_LOAD_FILE)->EnableWindow(canCheck);
     GetDlgItem(IDC_EDIT_EMAIL)->EnableWindow(canCheck);
 }
-
 void CTempMailCheckerDlg::OnBnClickedBtnSwitchUser()
 {
     UserSession nextUser;
@@ -572,4 +669,3 @@ void CTempMailCheckerDlg::OnBnClickedBtnSwitchUser()
         m_editLog.SetWindowText(logMsg);
     }
 }
-
