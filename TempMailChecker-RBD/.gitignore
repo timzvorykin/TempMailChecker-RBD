@@ -1,0 +1,20 @@
+# Visual Studio
+.vs/
+x64/
+x86/
+Debug/
+Release/
+TempMailChecker/
+*.user
+*.suo
+*.aps
+*.pch
+*.obj
+*.pdb
+*.ilk
+*.ipch
+
+# Локальные файлы Ред Базы Данных и клиентская библиотека
+*.fdb
+*.fbk
+fbclient.dll
