@@ -7,10 +7,238 @@
 #include "DbArchiveDlg.h"
 #include "resource.h"
 #include <afxdialogex.h>
+#include <algorithm>
 #include <windns.h>
 #pragma comment(lib, "Dnsapi.lib")
 
-#define IDC_BTN_OPEN_DB_DIR 5010
+#define IDC_BTN_OPEN_DB_DIR   5010
+#define IDC_LBL_SEARCH_EMAIL  5011
+#define IDC_EDIT_SEARCH_EMAIL 5012
+#define IDC_LBL_FILTER_STATUS 5013
+#define IDC_COMBO_FILTER      5014
+
+enum CheckFilterCategory
+{
+    CAT_OK = 1,
+    CAT_DISPOSABLE = 2,
+    CAT_INVALID = 3,
+    CAT_NO_MX = 4
+};
+
+struct CheckedEmailRow
+{
+    CString email;
+    CString status;
+    CString checkedAt;
+    int category;
+};
+
+static std::vector<CheckedEmailRow> g_checkedRows;
+static int g_sortColumn = -1;
+static bool g_sortAscending = true;
+
+static CString MakeSortableTimestampKey(const CString& ts)
+{
+    if (ts.GetLength() >= 19 && ts[2] == _T('.') && ts[5] == _T('.') && ts[10] == _T(' '))
+    {
+        return ts.Mid(6, 4) + ts.Mid(3, 2) + ts.Mid(0, 2) + ts.Mid(11, 8);
+    }
+    return ts;
+}
+
+static void SortCheckedRowsByColumn(int col)
+{
+    if (g_sortColumn == col)
+        g_sortAscending = !g_sortAscending;
+    else
+    {
+        g_sortColumn = col;
+        g_sortAscending = true;
+    }
+
+    std::stable_sort(g_checkedRows.begin(), g_checkedRows.end(),
+        [col](const CheckedEmailRow& a, const CheckedEmailRow& b) {
+            int cmp = 0;
+            if (col == 0)
+            {
+                cmp = a.email.CompareNoCase(b.email);
+            }
+            else if (col == 1)
+            {
+                cmp = (a.category < b.category) ? -1 : ((a.category > b.category) ? 1 : a.status.CompareNoCase(b.status));
+            }
+            else if (col == 2)
+            {
+                CString ka = MakeSortableTimestampKey(a.checkedAt);
+                CString kb = MakeSortableTimestampKey(b.checkedAt);
+                cmp = ka.Compare(kb);
+            }
+            return g_sortAscending ? (cmp < 0) : (cmp > 0);
+        });
+}
+
+static std::string LocalToUtf8(const CString& str)
+{
+    if (str.IsEmpty()) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, str, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return "";
+    std::string res(len - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, str, -1, &res[0], len, nullptr, nullptr);
+    return res;
+}
+
+static CString LocalFromUtf8(const char* utf8Str, int len)
+{
+    if (!utf8Str || len <= 0) return _T("");
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8Str, len, nullptr, 0);
+    if (wlen <= 0) return _T("");
+    CString res;
+    LPWSTR buf = res.GetBuffer(wlen + 1);
+    MultiByteToWideChar(CP_UTF8, 0, utf8Str, len, buf, wlen);
+    buf[wlen] = L'\0';
+    res.ReleaseBuffer();
+    return res;
+}
+static CString FormatCurrentTimestamp()
+{
+    CTime now = CTime::GetCurrentTime();
+    CString ts;
+    ts.Format(_T("%02d.%02d.%04d %02d:%02d:%02d"),
+        now.GetDay(), now.GetMonth(), now.GetYear(),
+        now.GetHour(), now.GetMinute(), now.GetSecond());
+    return ts;
+}
+
+static CString GetHistoryFilePath(const CString& appDir)
+{
+    return appDir + _T("\\checked_history.tsv");
+}
+
+static CString SanitizeTsvField(CString value)
+{
+    value.Replace(_T('\t'), _T(' '));
+    value.Replace(_T('\r'), _T(' '));
+    value.Replace(_T('\n'), _T(' '));
+    return value;
+}
+
+static void SaveCheckedHistory(const CString& appDir)
+{
+    std::string utf8 = "\xEF\xBB\xBF";
+    for (const auto& row : g_checkedRows)
+    {
+        CString line;
+        line.Format(_T("%d\t%s\t%s\t%s\r\n"),
+            row.category,
+            (LPCTSTR)SanitizeTsvField(row.email),
+            (LPCTSTR)SanitizeTsvField(row.status),
+            (LPCTSTR)SanitizeTsvField(row.checkedAt));
+        utf8 += LocalToUtf8(line);
+    }
+
+    CFile file;
+    if (file.Open(GetHistoryFilePath(appDir), CFile::modeCreate | CFile::modeWrite | CFile::shareDenyWrite))
+    {
+        if (!utf8.empty())
+            file.Write(utf8.data(), static_cast<UINT>(utf8.size()));
+        file.Close();
+    }
+}
+
+static bool LoadCheckedHistory(const CString& appDir)
+{
+    g_checkedRows.clear();
+    CFile file;
+    if (!file.Open(GetHistoryFilePath(appDir), CFile::modeRead | CFile::shareDenyWrite))
+        return false;
+
+    ULONGLONG fileLen = file.GetLength();
+    if (fileLen == 0)
+    {
+        file.Close();
+        return false;
+    }
+
+    std::string raw(static_cast<size_t>(fileLen), '\0');
+    file.Read(&raw[0], static_cast<UINT>(fileLen));
+    file.Close();
+
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF)
+    {
+        raw.erase(0, 3);
+    }
+
+    size_t pos = 0;
+    while (pos < raw.size())
+    {
+        size_t end = raw.find('\n', pos);
+        std::string lineUtf8 = (end == std::string::npos) ? raw.substr(pos) : raw.substr(pos, end - pos);
+        pos = (end == std::string::npos) ? raw.size() : end + 1;
+        if (!lineUtf8.empty() && lineUtf8.back() == '\r')
+            lineUtf8.pop_back();
+        if (lineUtf8.empty())
+            continue;
+
+        CString line = LocalFromUtf8(lineUtf8.c_str(), static_cast<int>(lineUtf8.size()));
+        int t1 = line.Find(_T('\t'));
+        int t2 = (t1 != -1) ? line.Find(_T('\t'), t1 + 1) : -1;
+        int t3 = (t2 != -1) ? line.Find(_T('\t'), t2 + 1) : -1;
+        if (t1 == -1 || t2 == -1 || t3 == -1)
+            continue;
+
+        CheckedEmailRow row;
+        row.category = _ttoi(line.Left(t1));
+        row.email = line.Mid(t1 + 1, t2 - t1 - 1);
+        row.status = line.Mid(t2 + 1, t3 - t2 - 1);
+        row.checkedAt = line.Mid(t3 + 1);
+        if (!row.email.IsEmpty())
+            g_checkedRows.push_back(row);
+    }
+
+    return !g_checkedRows.empty();
+}
+
+static void RefreshFilteredResults(CWnd* pDlg, CListCtrl& listCtrl)
+{
+    CString query;
+    if (CWnd* pSearch = pDlg->GetDlgItem(IDC_EDIT_SEARCH_EMAIL))
+        pSearch->GetWindowText(query);
+    query.Trim();
+    query.MakeLower();
+
+    int filterSel = 0;
+    if (CComboBox* pCombo = static_cast<CComboBox*>(pDlg->GetDlgItem(IDC_COMBO_FILTER)))
+    {
+        int cur = pCombo->GetCurSel();
+        if (cur != CB_ERR)
+            filterSel = cur;
+    }
+
+    listCtrl.SetRedraw(FALSE);
+    listCtrl.DeleteAllItems();
+
+    for (const auto& row : g_checkedRows)
+    {
+        if (filterSel != 0 && row.category != filterSel)
+            continue;
+        if (!query.IsEmpty())
+        {
+            CString emailLow = row.email;
+            emailLow.MakeLower();
+            if (emailLow.Find(query) == -1)
+                continue;
+        }
+        int idx = listCtrl.InsertItem(listCtrl.GetItemCount(), row.email);
+        listCtrl.SetItemText(idx, 1, row.status);
+        listCtrl.SetItemText(idx, 2, row.checkedAt);
+    }
+
+    listCtrl.SetRedraw(TRUE);
+    listCtrl.Invalidate();
+}
 
 static bool HasValidMxRecord(const CString& domain, bool& outNetworkOffline)
 {
@@ -24,9 +252,7 @@ static bool HasValidMxRecord(const CString& domain, bool& outNetworkOffline)
         return true;
     }
     if (pDnsRecord != nullptr)
-    {
         DnsRecordListFree(pDnsRecord, DnsFreeRecordList);
-    }
     if (status == ERROR_TIMEOUT || status == WSAENETUNREACH || status == WSAEHOSTUNREACH)
     {
         outNetworkOffline = true;
@@ -34,44 +260,9 @@ static bool HasValidMxRecord(const CString& domain, bool& outNetworkOffline)
     }
     return false;
 }
-
 #ifdef _DEBUG
 #define new DEBUG_NEW
 #endif
-
-static bool IsValidEmailStrict(const CString& email)
-{
-    int atPos = email.Find(_T('@'));
-    if (atPos <= 0 || atPos != email.ReverseFind(_T('@')))
-        return false;
-
-    CString local = email.Left(atPos);
-    CString domain = email.Mid(atPos + 1);
-
-    if (local.IsEmpty() || domain.GetLength() < 4)
-        return false;
-
-    if (email.Find(_T(' ')) != -1 || email.Find(_T("..")) != -1)
-        return false;
-    if (local[0] == _T('.') || local[local.GetLength() - 1] == _T('.'))
-        return false;
-    if (domain[0] == _T('.') || domain[domain.GetLength() - 1] == _T('.'))
-        return false;
-
-    int lastDot = domain.ReverseFind(_T('.'));
-    if (lastDot == -1 || domain.GetLength() - lastDot - 1 < 2)
-        return false;
-
-    CString tld = domain.Mid(lastDot);
-    CString beforeTld = domain.Left(lastDot);
-    if (beforeTld.GetLength() >= tld.GetLength() &&
-        beforeTld.Right(tld.GetLength()).CompareNoCase(tld) == 0)
-    {
-        return false;
-    }
-
-    return true;
-}
 
 class CDbConnectPromptDlg : public CDialogEx {
 public:
@@ -139,6 +330,7 @@ public:
         CDialogEx::OnOK();
     }
 };
+
 BEGIN_MESSAGE_MAP(CTempMailCheckerDlg, CDialogEx)
     ON_WM_SYSCOMMAND()
     ON_WM_PAINT()
@@ -153,6 +345,9 @@ BEGIN_MESSAGE_MAP(CTempMailCheckerDlg, CDialogEx)
     ON_WM_GETMINMAXINFO()
     ON_BN_CLICKED(IDC_BTN_SWITCH_USER, &CTempMailCheckerDlg::OnBnClickedBtnSwitchUser)
     ON_BN_CLICKED(IDC_BTN_OPEN_DB_DIR, &CTempMailCheckerDlg::OnBnClickedBtnDbArchive)
+    ON_EN_CHANGE(IDC_EDIT_SEARCH_EMAIL, &CTempMailCheckerDlg::OnBnClickedBtnDbArchive)
+    ON_CBN_SELCHANGE(IDC_COMBO_FILTER, &CTempMailCheckerDlg::OnBnClickedBtnDbArchive)
+    ON_NOTIFY(LVN_COLUMNCLICK, IDC_LIST_RESULTS, reinterpret_cast<void (CCmdTarget::*)(NMHDR*, LRESULT*)>(&CTempMailCheckerDlg::OnBnClickedBtnDbArchive))
 END_MESSAGE_MAP()
 
 CTempMailCheckerDlg::CTempMailCheckerDlg(CWnd* pParent)
@@ -173,14 +368,15 @@ CString CTempMailCheckerDlg::GetAppDir() const {
     CString strPath(szPath);
     return strPath.Left(strPath.ReverseFind('\\'));
 }
-
 BOOL CTempMailCheckerDlg::OnInitDialog() {
     CDialogEx::OnInitDialog();
     SetIcon(m_hIcon, TRUE);
     SetIcon(m_hIcon, FALSE);
 
-    m_listResults.InsertColumn(0, _T("Email"), LVCFMT_LEFT, 300);
-    m_listResults.InsertColumn(1, _T("Статус"), LVCFMT_LEFT, 240);
+    g_checkedRows.clear();
+    m_listResults.InsertColumn(0, _T("Email"), LVCFMT_LEFT, 290);
+    m_listResults.InsertColumn(1, _T("Статус"), LVCFMT_LEFT, 260);
+    m_listResults.InsertColumn(2, _T("Дата проверки"), LVCFMT_LEFT, 165);
     m_listResults.SetExtendedStyle(LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
 
     CString appDir = GetAppDir();
@@ -262,26 +458,98 @@ BOOL CTempMailCheckerDlg::OnInitDialog() {
 
     ApplyUserPermissions();
 
-    CRect rcArch(160, 318, 295, 350);
-    if (CWnd* pArch = GetDlgItem(IDC_BTN_DB_ARCHIVE)) {
-        pArch->GetWindowRect(&rcArch);
-        ScreenToClient(&rcArch);
-    }
+    CFont* pFont = GetFont();
+
+    CStatic* pLblSearch = new CStatic();
+    pLblSearch->Create(_T("Поиск:"), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, CRect(0, 0, 48, 26), this, IDC_LBL_SEARCH_EMAIL);
+    pLblSearch->SetFont(pFont);
+
+    CEdit* pEditSearch = new CEdit();
+    pEditSearch->CreateEx(WS_EX_CLIENTEDGE, _T("EDIT"), _T(""),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        CRect(0, 0, 220, 26), this, IDC_EDIT_SEARCH_EMAIL);
+    pEditSearch->SetFont(pFont);
+
+    CStatic* pLblFilter = new CStatic();
+    pLblFilter->Create(_T("Фильтр:"), WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, CRect(0, 0, 52, 26), this, IDC_LBL_FILTER_STATUS);
+    pLblFilter->SetFont(pFont);
+
+    CComboBox* pComboFilter = new CComboBox();
+    pComboFilter->Create(WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        CRect(0, 0, 210, 180), this, IDC_COMBO_FILTER);
+    pComboFilter->SetFont(pFont);
+    pComboFilter->AddString(_T("Все"));
+    pComboFilter->AddString(_T("Корректная (OK)"));
+    pComboFilter->AddString(_T("Временная (ненадёжная)"));
+    pComboFilter->AddString(_T("Некорректный формат"));
+    pComboFilter->AddString(_T("Нет MX"));
+    pComboFilter->SetCurSel(0);
+
     CButton* pBtnDbDir = new CButton();
     pBtnDbDir->Create(_T("Папка БД"), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        CRect(rcArch.right + 8, rcArch.top, rcArch.right + 98, rcArch.bottom),
-        this, IDC_BTN_OPEN_DB_DIR);
-    pBtnDbDir->SetFont(GetFont());
+        CRect(0, 0, 90, 32), this, IDC_BTN_OPEN_DB_DIR);
+    pBtnDbDir->SetFont(pFont);
 
-    if (m_dbManager.LoadActiveDomains(m_disposableDomains, err)) {
-        CString logMsg;
+    CRect rcWin;
+    GetWindowRect(&rcWin);
+    if (rcWin.Width() < 880)
+        SetWindowPos(nullptr, 0, 0, 880, rcWin.Height(), SWP_NOMOVE | SWP_NOZORDER);
+    CRect rcCli;
+    GetClientRect(&rcCli);
+    PostMessage(WM_SIZE, SIZE_RESTORED, MAKELPARAM(rcCli.Width(), rcCli.Height()));
+
+    CString logMsg;
+    if (m_dbManager.LoadActiveDomains(m_disposableDomains, err))
         logMsg.Format(_T("[OK] Подключено к Ред БД. Загружено %zu временных доменов.\r\n"), m_disposableDomains.size());
-        m_editLog.SetWindowText(logMsg);
+    else
+        logMsg = _T("[ОШИБКА] ") + err + _T("\r\n");
+
+    if (LoadCheckedHistory(appDir)) {
+        logMsg.AppendFormat(_T("[OK] Восстановлено записей с прошлой сессии: %zu.\r\n"), g_checkedRows.size());
     }
     else {
-        m_editLog.SetWindowText(_T("[ОШИБКА] ") + err);
+        static const LPCTSTR kDemoEmails[] = {
+            _T("ivan.petrov@mail.ru"),
+            _T("elena.smirnova@yandex.ru"),
+            _T("andrey.egorov@mivlgu.ru"),
+            _T("temp.demo@mailinator.com"),
+            _T("anon.demo@10minutemail.com"),
+            _T("wrong-email-format.ru"),
+            _T("user..dots@gmail.com"),
+            _T("demo@nonexistent-domain-xyz123.ru")
+        };
+        CString nowStr = FormatCurrentTimestamp();
+        for (LPCTSTR raw : kDemoEmails) {
+            CString email(raw);
+            if (!IsValidEmail(email)) {
+                m_dbManager.LogCheck(email, _T(""), _T("INVALID"), m_currentUser.userId, 0, err);
+                g_checkedRows.push_back({ email, _T("⚠️ НЕКОРРЕКТНЫЙ ФОРМАТ"), nowStr, CAT_INVALID });
+                continue;
+            }
+            CString domain = email.Mid(email.Find(_T('@')) + 1);
+            domain.MakeLower();
+            bool isTemp = IsDisposable(email);
+            bool offline = false;
+            bool hasMx = !isTemp ? HasValidMxRecord(domain, offline) : false;
+            if (isTemp) {
+                m_dbManager.LogCheck(email, domain, _T("DISPOSABLE"), m_currentUser.userId, 0, err);
+                g_checkedRows.push_back({ email, _T("❌ НЕНАДЕЖНЫЙ (временный)"), nowStr, CAT_DISPOSABLE });
+            }
+            else if (!hasMx) {
+                m_dbManager.LogCheck(email, domain, _T("NO_MX"), m_currentUser.userId, 0, err);
+                g_checkedRows.push_back({ email, _T("⚠️ ДОМЕН НЕ СУЩЕСТВУЕТ (нет MX)"), nowStr, CAT_NO_MX });
+            }
+            else {
+                m_dbManager.LogCheck(email, domain, _T("OK"), m_currentUser.userId, 0, err);
+                g_checkedRows.push_back({ email, _T("✅ ОК (постоянный)"), nowStr, CAT_OK });
+            }
+        }
+        SaveCheckedHistory(appDir);
+        logMsg.AppendFormat(_T("[DEMO] Таблица была пуста — проверено %zu демонстрационных адресов.\r\n"), g_checkedRows.size());
     }
 
+    RefreshFilteredResults(this, m_listResults);
+    m_editLog.SetWindowText(logMsg);
     return TRUE;
 }
 void CTempMailCheckerDlg::OnSysCommand(UINT nID, LPARAM lParam) {
@@ -344,9 +612,8 @@ bool CTempMailCheckerDlg::IsValidEmail(const CString& email) const {
     CString dotTld = _T(".") + tld;
     CString beforeTld = domain.Left(lastDotPos);
     if (beforeTld.GetLength() >= dotTld.GetLength() &&
-        beforeTld.Right(dotTld.GetLength()).CompareNoCase(dotTld) == 0) {
+        beforeTld.Right(dotTld.GetLength()).CompareNoCase(dotTld) == 0)
         return false;
-    }
 
     return true;
 }
@@ -380,8 +647,12 @@ void CTempMailCheckerDlg::OnBnClickedBtnCheckSingle() {
         return;
     }
 
+    CString nowStr = FormatCurrentTimestamp();
     if (!IsValidEmail(email)) {
         m_dbManager.LogCheck(email, _T(""), _T("INVALID"), m_currentUser.userId, 0, err);
+        g_checkedRows.insert(g_checkedRows.begin(), { email, _T("⚠️ НЕКОРРЕКТНЫЙ ФОРМАТ"), nowStr, CAT_INVALID });
+        SaveCheckedHistory(GetAppDir());
+        RefreshFilteredResults(this, m_listResults);
         MessageBox(_T("Некорректный формат email-адреса!"), _T("Ошибка"), MB_OK | MB_ICONWARNING);
         return;
     }
@@ -393,31 +664,37 @@ void CTempMailCheckerDlg::OnBnClickedBtnCheckSingle() {
     bool hasMx = !isTemp ? HasValidMxRecord(domain, offline) : false;
 
     CString status, dbResult;
+    int category = CAT_OK;
     if (isTemp) {
         status = _T("❌ НЕНАДЕЖНЫЙ (временный)");
         dbResult = _T("DISPOSABLE");
+        category = CAT_DISPOSABLE;
     }
     else if (!hasMx) {
         status = _T("⚠️ ДОМЕН НЕ СУЩЕСТВУЕТ (нет MX)");
         dbResult = _T("NO_MX");
+        category = CAT_NO_MX;
     }
     else {
         status = _T("✅ ОК (постоянный)");
         dbResult = _T("OK");
+        category = CAT_OK;
     }
 
     m_dbManager.LogCheck(email, domain, dbResult, m_currentUser.userId, 0, err);
-
-    int index = m_listResults.InsertItem(0, email);
-    m_listResults.SetItemText(index, 1, status);
+    g_checkedRows.insert(g_checkedRows.begin(), { email, status, nowStr, category });
+    SaveCheckedHistory(GetAppDir());
+    RefreshFilteredResults(this, m_listResults);
 
     CString logMsg;
     m_editLog.GetWindowText(logMsg);
-    logMsg.AppendFormat(_T("✅ Проверен и записан в БД: %s → %s\r\n"), (LPCTSTR)email, (LPCTSTR)status);
+    logMsg.AppendFormat(_T("✅ Проверен и записан в БД [%s]: %s → %s\r\n"),
+        (LPCTSTR)nowStr, (LPCTSTR)email, (LPCTSTR)status);
     m_editLog.SetWindowText(logMsg);
     m_editEmail.SetWindowText(_T(""));
     m_editEmail.SetFocus();
 }
+
 void CTempMailCheckerDlg::OnBnClickedBtnLoadFile() {
     CFileDialog dlg(TRUE, _T("*.txt"), NULL, OFN_HIDEREADONLY | OFN_FILEMUSTEXIST,
         _T("Text Files (*.txt)|*.txt|CSV Files (*.csv)|*.csv|All Files (*.*)|*.*||"), this);
@@ -437,19 +714,19 @@ void CTempMailCheckerDlg::OnBnClickedBtnLoadFile() {
         m_dbManager.SaveFileBlob(fileName, _T("INPUT_LIST"), rawBytes, m_currentUser.userId, dbFileId, err);
     }
 
-    m_listResults.DeleteAllItems();
     CStdioFile file;
     if (!file.Open(filePath, CFile::modeRead | CFile::shareDenyWrite)) return;
 
+    std::vector<CheckedEmailRow> batchRows;
     CString line;
     int processedCount = 0, tempCount = 0, invalidCount = 0;
     while (file.ReadString(line)) {
         line.Trim();
         if (line.IsEmpty()) continue;
 
+        CString nowStr = FormatCurrentTimestamp();
         if (!IsValidEmail(line)) {
-            int idx = m_listResults.InsertItem(m_listResults.GetItemCount(), line);
-            m_listResults.SetItemText(idx, 1, _T("⚠️ НЕКОРРЕКТНЫЙ ФОРМАТ"));
+            batchRows.push_back({ line, _T("⚠️ НЕКОРРЕКТНЫЙ ФОРМАТ"), nowStr, CAT_INVALID });
             m_dbManager.LogCheck(line, _T(""), _T("INVALID"), m_currentUser.userId, dbFileId, err);
             invalidCount++;
             continue;
@@ -458,19 +735,26 @@ void CTempMailCheckerDlg::OnBnClickedBtnLoadFile() {
         domain.MakeLower();
         bool isTemp = IsDisposable(line);
         if (isTemp) tempCount++;
-        int idx = m_listResults.InsertItem(m_listResults.GetItemCount(), line);
-        m_listResults.SetItemText(idx, 1, isTemp ? _T("❌ НЕНАДЕЖНЫЙ") : _T("✅ ОК"));
+        batchRows.push_back({
+            line,
+            isTemp ? _T("❌ НЕНАДЕЖНЫЙ (временный)") : _T("✅ ОК (постоянный)"),
+            nowStr,
+            isTemp ? CAT_DISPOSABLE : CAT_OK
+            });
         m_dbManager.LogCheck(line, domain, isTemp ? _T("DISPOSABLE") : _T("OK"), m_currentUser.userId, dbFileId, err);
         processedCount++;
     }
     file.Close();
+
+    g_checkedRows.insert(g_checkedRows.begin(), batchRows.begin(), batchRows.end());
+    SaveCheckedHistory(GetAppDir());
+    RefreshFilteredResults(this, m_listResults);
 
     CString logMsg;
     logMsg.Format(_T("[OK] Файл сохранён в BLOB (ID=%d) и обработан: корректных %d, временных %d, ошибок %d.\r\n"),
         dbFileId, processedCount, tempCount, invalidCount);
     m_editLog.SetWindowText(logMsg);
 }
-
 void CTempMailCheckerDlg::OnBnClickedBtnSaveFile() {
     if (m_listResults.GetItemCount() == 0) {
         MessageBox(_T("Нет данных для сохранения!"), _T("Внимание"), MB_OK | MB_ICONINFORMATION);
@@ -499,9 +783,10 @@ void CTempMailCheckerDlg::OnBnClickedBtnSaveFile() {
     int count = m_listResults.GetItemCount();
     for (int i = 0; i < count; i++) {
         CString line;
-        line.Format(_T("%-4d  %-45s %s"), i + 1,
+        line.Format(_T("%-4d  %-40s %-28s %s"), i + 1,
             (LPCTSTR)m_listResults.GetItemText(i, 0),
-            (LPCTSTR)m_listResults.GetItemText(i, 1));
+            (LPCTSTR)m_listResults.GetItemText(i, 1),
+            (LPCTSTR)m_listResults.GetItemText(i, 2));
         AppendUtf8Line(reportBuf, line);
     }
 
@@ -530,27 +815,42 @@ void CTempMailCheckerDlg::OnBnClickedBtnAddDomain() {
 
 void CTempMailCheckerDlg::OnBnClickedBtnDbArchive() {
     const MSG* pMsg = GetCurrentMessage();
-    if (pMsg && pMsg->message == WM_COMMAND && LOWORD(pMsg->wParam) == IDC_BTN_OPEN_DB_DIR) {
-        CString appDir = GetAppDir();
-        CString iniPath = appDir + _T("\\config.ini");
-        TCHAR buf[512];
-        GetPrivateProfileString(_T("Database"), _T("Path"), _T("TEMPMAIL.FDB"), buf, 512, iniPath);
-        CString dbPath = buf;
-        if (dbPath.IsEmpty()) dbPath = _T("TEMPMAIL.FDB");
-
-        if (dbPath.Find(_T(':')) == -1) {
-            CString srcDb = appDir + _T("\\") + dbPath;
-            bool hasNonAscii = false;
-            for (int i = 0; i < srcDb.GetLength(); ++i) {
-                if (srcDb[i] > 127) { hasNonAscii = true; break; }
-            }
-            dbPath = hasNonAscii ? (_T("C:\\Users\\Public\\TempMailChecker\\") + dbPath) : srcDb;
+    if (pMsg && pMsg->message == WM_NOTIFY && pMsg->lParam != 0) {
+        NMLISTVIEW* pLv = reinterpret_cast<NMLISTVIEW*>(pMsg->lParam);
+        if (pLv->hdr.idFrom == IDC_LIST_RESULTS && pLv->hdr.code == LVN_COLUMNCLICK) {
+            SortCheckedRowsByColumn(pLv->iSubItem);
+            RefreshFilteredResults(this, m_listResults);
+            return;
         }
+    }
+    if (pMsg && pMsg->message == WM_COMMAND) {
+        UINT ctrlId = LOWORD(pMsg->wParam);
+        if (ctrlId == IDC_EDIT_SEARCH_EMAIL || ctrlId == IDC_COMBO_FILTER) {
+            RefreshFilteredResults(this, m_listResults);
+            return;
+        }
+        if (ctrlId == IDC_BTN_OPEN_DB_DIR) {
+            CString appDir = GetAppDir();
+            CString iniPath = appDir + _T("\\config.ini");
+            TCHAR buf[512];
+            GetPrivateProfileString(_T("Database"), _T("Path"), _T("TEMPMAIL.FDB"), buf, 512, iniPath);
+            CString dbPath = buf;
+            if (dbPath.IsEmpty()) dbPath = _T("TEMPMAIL.FDB");
 
-        CString param;
-        param.Format(_T("/select,\"%s\""), (LPCTSTR)dbPath);
-        ShellExecute(NULL, _T("open"), _T("explorer.exe"), param, NULL, SW_SHOWNORMAL);
-        return;
+            if (dbPath.Find(_T(':')) == -1) {
+                CString srcDb = appDir + _T("\\") + dbPath;
+                bool hasNonAscii = false;
+                for (int i = 0; i < srcDb.GetLength(); ++i) {
+                    if (srcDb[i] > 127) { hasNonAscii = true; break; }
+                }
+                dbPath = hasNonAscii ? (_T("C:\\Users\\Public\\TempMailChecker\\") + dbPath) : srcDb;
+            }
+
+            CString param;
+            param.Format(_T("/select,\"%s\""), (LPCTSTR)dbPath);
+            ShellExecute(NULL, _T("open"), _T("explorer.exe"), param, NULL, SW_SHOWNORMAL);
+            return;
+        }
     }
 
     CDbArchiveDlg archiveDlg(&m_dbManager, m_currentUser, this);
@@ -558,31 +858,32 @@ void CTempMailCheckerDlg::OnBnClickedBtnDbArchive() {
 }
 
 void CTempMailCheckerDlg::OnBnClickedBtnClearAll() {
-    if (m_listResults.GetItemCount() > 0 &&
+    if (!g_checkedRows.empty() &&
         MessageBox(_T("Очистить таблицу результатов?"), _T("Подтверждение"), MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     m_editEmail.SetWindowText(_T(""));
+    SetDlgItemText(IDC_EDIT_SEARCH_EMAIL, _T(""));
+    if (CComboBox* pCombo = static_cast<CComboBox*>(GetDlgItem(IDC_COMBO_FILTER)))
+        pCombo->SetCurSel(0);
+    g_checkedRows.clear();
+    SaveCheckedHistory(GetAppDir());
     m_listResults.DeleteAllItems();
     m_editEmail.SetFocus();
 }
 
-void CTempMailCheckerDlg::OnGetMinMaxInfo(MINMAXINFO* lpMMI)
-{
-    lpMMI->ptMinTrackSize.x = 840;
-    lpMMI->ptMinTrackSize.y = 480;
+void CTempMailCheckerDlg::OnGetMinMaxInfo(MINMAXINFO* lpMMI) {
+    lpMMI->ptMinTrackSize.x = 880;
+    lpMMI->ptMinTrackSize.y = 500;
     CDialogEx::OnGetMinMaxInfo(lpMMI);
 }
 
-void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy)
-{
+void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy) {
     CDialogEx::OnSize(nType, cx, cy);
     if (!IsWindow(m_listResults.GetSafeHwnd()) || cx <= 0 || cy <= 0)
         return;
 
-    const int margin = 11;
-    const int topBarH = 38;
-    const int btnW1 = 100, btnW2 = 125, btnW3 = 115;
-    const int gap = 8;
+    const int margin = 11, topBarH = 38, filterBarH = 26;
+    const int btnW1 = 100, btnW2 = 125, btnW3 = 115, gap = 8;
 
     int rightBtnsTotal = btnW1 + btnW2 + btnW3 + gap * 3;
     int editW = max(120, cx - margin * 2 - rightBtnsTotal);
@@ -592,11 +893,18 @@ void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy)
     if (CWnd* p = GetDlgItem(IDC_BTN_LOAD_FILE))    p->MoveWindow(xPos, margin, btnW2, topBarH); xPos += btnW2 + gap;
     if (CWnd* p = GetDlgItem(IDC_BTN_ADMIN_PANEL))  p->MoveWindow(xPos, margin, btnW3, topBarH);
 
-    int logH = 120;
-    int midBarH = 32;
+    int filterY = margin + topBarH + gap;
+    int lblSearchW = 46, lblFilterW = 52, comboW = 205;
+    int searchW = max(140, cx - margin * 2 - lblSearchW - lblFilterW - comboW - gap * 3);
+    int fx = margin;
+    if (CWnd* p = GetDlgItem(IDC_LBL_SEARCH_EMAIL))  p->MoveWindow(fx, filterY, lblSearchW, filterBarH); fx += lblSearchW + gap;
+    if (CWnd* p = GetDlgItem(IDC_EDIT_SEARCH_EMAIL)) p->MoveWindow(fx, filterY, searchW, filterBarH);    fx += searchW + gap;
+    if (CWnd* p = GetDlgItem(IDC_LBL_FILTER_STATUS)) p->MoveWindow(fx, filterY, lblFilterW, filterBarH); fx += lblFilterW + gap;
+    if (CWnd* p = GetDlgItem(IDC_COMBO_FILTER))      p->MoveWindow(fx, filterY + 1, comboW, 180);
+
+    int logH = 120, midBarH = 32;
     int logY = cy - margin - logH;
     int midY = logY - gap - midBarH;
-
     if (CWnd* p = GetDlgItem(IDC_EDIT_LOG)) p->MoveWindow(margin, logY, cx - margin * 2, logH);
 
     CWnd* pSwitch = GetDlgItem(IDC_BTN_SWITCH_USER);
@@ -613,31 +921,32 @@ void CTempMailCheckerDlg::OnSize(UINT nType, int cx, int cy)
     int infoW = max(60, cx - margin - bClearW - (pSwitch ? (bSwitchW + gap) : 0) - gap - infoX);
     if (CWnd* p = GetDlgItem(IDC_STATIC_USER_INFO)) p->MoveWindow(infoX, midY + 7, infoW, 20);
 
-    int listY = margin + topBarH + gap;
+    int listY = filterY + filterBarH + gap;
     int listH = max(80, midY - gap - listY);
-    m_listResults.MoveWindow(margin, listY, cx - margin * 2, listH, FALSE);
+    int listW = cx - margin * 2;
+    m_listResults.MoveWindow(margin, listY, listW, listH, FALSE);
+
+    int col0 = max(220, (listW * 42) / 100);
+    int col1 = max(200, (listW * 35) / 100);
+    m_listResults.SetColumnWidth(0, col0);
+    m_listResults.SetColumnWidth(1, col1);
+    m_listResults.SetColumnWidth(2, LVSCW_AUTOSIZE_USEHEADER);
 
     Invalidate(TRUE);
 }
 
-BOOL CTempMailCheckerDlg::PreTranslateMessage(MSG* pMsg)
-{
-    if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_RETURN)
-    {
+BOOL CTempMailCheckerDlg::PreTranslateMessage(MSG* pMsg) {
+    if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_RETURN) {
         if (GetFocus() == GetDlgItem(IDC_EDIT_EMAIL))
-        {
             OnBnClickedBtnCheckSingle();
-        }
         return TRUE;
     }
     return CDialogEx::PreTranslateMessage(pMsg);
 }
 
-void CTempMailCheckerDlg::ApplyUserPermissions()
-{
+void CTempMailCheckerDlg::ApplyUserPermissions() {
     CString rolesStr;
-    for (size_t i = 0; i < m_currentUser.roles.size(); ++i)
-    {
+    for (size_t i = 0; i < m_currentUser.roles.size(); ++i) {
         if (i > 0) rolesStr += _T(", ");
         rolesStr += m_currentUser.roles[i];
     }
@@ -653,16 +962,19 @@ void CTempMailCheckerDlg::ApplyUserPermissions()
     GetDlgItem(IDC_BTN_LOAD_FILE)->EnableWindow(canCheck);
     GetDlgItem(IDC_EDIT_EMAIL)->EnableWindow(canCheck);
 }
-void CTempMailCheckerDlg::OnBnClickedBtnSwitchUser()
-{
+
+void CTempMailCheckerDlg::OnBnClickedBtnSwitchUser() {
     UserSession nextUser;
     CLoginDlg loginDlg(&m_dbManager, nextUser, this);
-    if (loginDlg.DoModal() == IDOK)
-    {
+    if (loginDlg.DoModal() == IDOK) {
         m_currentUser = nextUser;
-        m_listResults.DeleteAllItems();
         m_editEmail.SetWindowText(_T(""));
+        SetDlgItemText(IDC_EDIT_SEARCH_EMAIL, _T(""));
+        if (CComboBox* pCombo = static_cast<CComboBox*>(GetDlgItem(IDC_COMBO_FILTER)))
+            pCombo->SetCurSel(0);
         ApplyUserPermissions();
+        LoadCheckedHistory(GetAppDir());
+        RefreshFilteredResults(this, m_listResults);
 
         CString logMsg;
         logMsg.Format(_T("[OK] Выполнена смена пользователя на: %s.\r\n"), (LPCTSTR)m_currentUser.username);

@@ -2,6 +2,8 @@
 #include "resource.h"
 #include "AdminDlg.h"
 
+#define IDC_EDIT_NEW_PASS_CONFIRM 5020
+
 BEGIN_MESSAGE_MAP(CAdminDlg, CDialogEx)
     ON_BN_CLICKED(IDC_BTN_CREATE_USER, &CAdminDlg::OnBnClickedCreateUser)
     ON_BN_CLICKED(IDC_BTN_DELETE_USER, &CAdminDlg::OnBnClickedDeleteUser)
@@ -39,6 +41,86 @@ BOOL CAdminDlg::OnInitDialog() {
     m_comboRole.AddString(_T("admin"));
     m_comboRole.SetCurSel(0);
 
+    CFont* pFont = GetFont();
+    auto makeLabel = [&](LPCTSTR text, const CRect& rc) {
+        CStatic* pLbl = new CStatic();
+        pLbl->Create(text, WS_CHILD | WS_VISIBLE, rc, this);
+        pLbl->SetFont(pFont);
+        };
+
+    const int lblH = 15;
+    const int rowGap = 6;
+
+    // Укорачиваем оба списка снизу, чтобы освободить место под подписи
+    for (CListCtrl* pList : { &m_listUsers, &m_listDomains }) {
+        CRect rc;
+        pList->GetWindowRect(&rc);
+        ScreenToClient(&rc);
+        rc.bottom -= (lblH + 2);
+        pList->MoveWindow(rc);
+    }
+
+    CRect rcUser, rcPass, rcDom;
+    m_editNewUser.GetWindowRect(&rcUser);   ScreenToClient(&rcUser);
+    m_editNewPass.GetWindowRect(&rcPass);   ScreenToClient(&rcPass);
+    m_editNewDomain.GetWindowRect(&rcDom);  ScreenToClient(&rcDom);
+
+    // Постоянные текстовые подписи над верхними полями
+    makeLabel(_T("Логин:"), CRect(rcUser.left, rcUser.top - lblH, rcUser.right, rcUser.top - 1));
+    makeLabel(_T("Пароль:"), CRect(rcPass.left, rcPass.top - lblH, rcPass.right, rcPass.top - 1));
+    makeLabel(_T("Домен:"), CRect(rcDom.left, rcDom.top - lblH, rcDom.right, rcDom.top - 1));
+
+    // Подпись и поле подтверждения пароля с тем же стилем рамки WS_EX_CLIENTEDGE
+    CRect rcConfLbl(rcPass.left, rcPass.bottom + rowGap, rcPass.right, rcPass.bottom + rowGap + lblH);
+    makeLabel(_T("Повтор пароля:"), rcConfLbl);
+
+    CRect rcConfirm(rcPass.left, rcConfLbl.bottom + 1, rcPass.right, rcConfLbl.bottom + 1 + rcPass.Height());
+    CEdit* pConfirm = new CEdit();
+    pConfirm->CreateEx(WS_EX_CLIENTEDGE, _T("EDIT"), _T(""),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        rcConfirm, this, IDC_EDIT_NEW_PASS_CONFIRM);
+    pConfirm->SetFont(pFont);
+    pConfirm->SetWindowPos(&m_editNewPass, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+    // Сдвигаем роль и кнопки левой колонки под поле подтверждения
+    const int shiftY = (rcConfirm.bottom + rowGap + 2) - (rcPass.bottom + rowGap);
+    for (UINT id : { (UINT)IDC_COMBO_NEW_ROLE, (UINT)IDC_BTN_CREATE_USER, (UINT)IDC_BTN_DELETE_USER }) {
+        if (CWnd* p = GetDlgItem(id)) {
+            CRect rc;
+            p->GetWindowRect(&rc);
+            ScreenToClient(&rc);
+            rc.OffsetRect(0, shiftY);
+            p->MoveWindow(rc);
+        }
+    }
+
+    // Расширяем обе рамки GroupBox вниз
+    CWnd* pChild = GetWindow(GW_CHILD);
+    while (pChild) {
+        TCHAR cls[32] = { 0 };
+        GetClassName(pChild->GetSafeHwnd(), cls, 32);
+        if (_tcsicmp(cls, _T("Button")) == 0 && (pChild->GetStyle() & BS_TYPEMASK) == BS_GROUPBOX) {
+            CRect rc;
+            pChild->GetWindowRect(&rc);
+            ScreenToClient(&rc);
+            rc.bottom += shiftY;
+            pChild->MoveWindow(rc);
+        }
+        pChild = pChild->GetWindow(GW_HWNDNEXT);
+    }
+
+    // Увеличиваем высоту окна и опускаем кнопку «Закрыть»
+    CRect rcWin;
+    GetWindowRect(&rcWin);
+    MoveWindow(rcWin.left, rcWin.top, rcWin.Width(), rcWin.Height() + shiftY);
+    if (CWnd* pClose = GetDlgItem(IDOK)) {
+        CRect rc;
+        pClose->GetWindowRect(&rc);
+        ScreenToClient(&rc);
+        rc.OffsetRect(0, shiftY);
+        pClose->MoveWindow(rc);
+    }
+
     RefreshUsers();
     RefreshDomains();
     return TRUE;
@@ -70,24 +152,34 @@ void CAdminDlg::RefreshDomains() {
         }
     }
 }
-
 void CAdminDlg::OnBnClickedCreateUser() {
-    CString login, pass, role, err;
+    CString login, pass, confirmPass, role, err;
     m_editNewUser.GetWindowText(login);
     m_editNewPass.GetWindowText(pass);
+    GetDlgItemText(IDC_EDIT_NEW_PASS_CONFIRM, confirmPass);
     login.Trim();
 
     int rSel = m_comboRole.GetCurSel();
     if (rSel != CB_ERR) m_comboRole.GetLBText(rSel, role);
 
-    if (login.IsEmpty() || pass.IsEmpty()) {
-        MessageBox(_T("Введите логин и пароль нового пользователя!"), _T("Внимание"), MB_OK | MB_ICONWARNING);
+    if (login.IsEmpty() || pass.IsEmpty() || confirmPass.IsEmpty()) {
+        MessageBox(_T("Введите логин, пароль и подтверждение пароля!"), _T("Внимание"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    if (pass != confirmPass) {
+        MessageBox(_T("Пароли не совпадают! Проверьте ввод."), _T("Ошибка"), MB_OK | MB_ICONWARNING);
+        if (CWnd* p = GetDlgItem(IDC_EDIT_NEW_PASS_CONFIRM)) {
+            p->SetWindowText(_T(""));
+            p->SetFocus();
+        }
         return;
     }
 
     if (m_pDb->CreateUser(login, pass, role, err)) {
         m_editNewUser.SetWindowText(_T(""));
         m_editNewPass.SetWindowText(_T(""));
+        SetDlgItemText(IDC_EDIT_NEW_PASS_CONFIRM, _T(""));
         RefreshUsers();
         MessageBox(_T("Пользователь успешно создан!"), _T("Готово"), MB_OK | MB_ICONINFORMATION);
     }
